@@ -1,14 +1,19 @@
 {
   "name": "golden-grain-api",
-  "version": "1.0.0",
-  "description": "Golden Grain stock management API (Express + MongoDB Atlas)",
-  "main": "server.js",
+  "version": "2.0.0",
+  "description": "Golden Grain stock management API (Express + MongoDB Atlas) serving the dashboard, inventory, analytics, settings and support pages.",
   "private": true,
+  "main": "server.js",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18.18.0"
+  },
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "NODE_ENV=development node --watch server.js",
+    "check": "node --check server.js",
+    "secret": "node -e \"console.log(require('crypto').randomBytes(48).toString('hex'))\""
   },
-  "engines": { "node": ">=18" },
   "dependencies": {
     "compression": "^1.7.5",
     "cors": "^2.8.5",
