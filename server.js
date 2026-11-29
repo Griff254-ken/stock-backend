@@ -1,29 +1,5 @@
 'use strict';
 
-/**
- * Golden Grain — Stock Management API
- * Express + MongoDB Atlas (Mongoose)
- *
- * Serves the API used by dashboard, inventory, analytics, settings and support
- * pages, and (optionally) the HTML pages themselves from ./public
- *
- * API
- *   POST   /api/auth/login
- *   GET    /api/inventory                  DELETE /api/inventory   (delete all)
- *   POST   /api/inventory
- *   GET    /api/inventory/movements        DELETE /api/inventory/movements
- *   GET    /api/inventory/:id              PUT    /api/inventory/:id
- *   DELETE /api/inventory/:id
- *   POST   /api/inventory/:id/movements
- *   GET    /api/settings                   PUT    /api/settings
- *   POST   /api/settings/reset
- *   POST   /api/support/messages           (public, strictly rate limited)
- *   GET    /api/support/messages           (auth)
- *   PATCH  /api/support/messages/:id       (auth)  { status }
- *   DELETE /api/support/messages/:id       (auth)
- *   GET    /healthz (liveness)             GET /readyz (readiness)
- */
-
 require('dotenv').config();
 
 const crypto = require('crypto');
@@ -55,6 +31,16 @@ function parseTrustProxy(v) {
   return v;
 }
 
+// "https://site.com/" and "https://site.com/app" both become "https://site.com"
+function parseOrigins(v) {
+  const out = new Set();
+  String(v || '').split(',').map(s => s.trim()).filter(Boolean).forEach(s => {
+    if (s === '*') { out.add('*'); return; }
+    try { out.add(new URL(s).origin); } catch (e) { /* reported by validateConfig */ out.add('!' + s); }
+  });
+  return [...out];
+}
+
 const config = {
   env: NODE_ENV,
   isProd: IS_PROD,
@@ -66,16 +52,27 @@ const config = {
   adminPassword: process.env.ADMIN_PASSWORD || '',
   jwtSecret: process.env.JWT_SECRET || '',
   jwtTtl: process.env.JWT_TTL || '30d',
-  corsOrigins: (process.env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
+  corsOrigins: parseOrigins(process.env.CORS_ORIGINS),
   trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
   staticDir: path.resolve(process.env.STATIC_DIR || path.join(__dirname, 'public')),
   // A shop usually shares one IP (Wi-Fi), so the limits are generous per IP.
   rateLimitMax: int(process.env.RATE_LIMIT_MAX, 3000),
   supportRateLimit: int(process.env.SUPPORT_RATE_LIMIT, 10), // messages per hour per IP
-  defaultEmail: process.env.DEFAULT_NOTIFY_EMAIL || 'immaculat.tallam@gmail.com'
+  loginRateLimit: int(process.env.LOGIN_RATE_LIMIT, 10), // failed attempts per 15 min per IP
+  // Must match the default the Settings page shows.
+  defaultEmail: process.env.DEFAULT_NOTIFY_EMAIL || 'immaculate.tallam@gmail.com',
+  // Optional email (HTTPS API, no extra dependency). Disabled unless RESEND_API_KEY is set.
+  resendKey: process.env.RESEND_API_KEY || '',
+  emailFrom: process.env.EMAIL_FROM || 'Golden Grain <onboarding@resend.dev>',
+  dailyHour: Math.min(Math.max(int(process.env.DAILY_SUMMARY_HOUR, 18), 0), 23),
+  timeZone: process.env.SHOP_TIMEZONE || 'Africa/Nairobi',
+  // Pings /healthz so free hosts don't put the server to sleep (opt-in).
+  keepAlive: bool(process.env.KEEP_ALIVE, false),
+  keepAliveUrl: process.env.KEEP_ALIVE_URL || process.env.RENDER_EXTERNAL_URL || ''
 };
 
 const GENERIC = 'We couldn’t complete that right now. Please try again in a moment.';
+const STARTING = 'The server is starting up. Please try again in a few seconds.';
 
 /* ============================================================
    LOGGER (structured JSON, one line per event)
@@ -88,10 +85,13 @@ function log(level, msg, extra) {
 function validateConfig() {
   const problems = [];
   if (!config.mongoUri) problems.push('MONGODB_URI is required (your MongoDB Atlas connection string).');
+  else if (!/^mongodb(\+srv)?:\/\//.test(config.mongoUri)) problems.push('MONGODB_URI must start with mongodb:// or mongodb+srv://.');
   if (config.authEnabled) {
     if (config.adminPassword.length < 10) problems.push('ADMIN_PASSWORD must be at least 10 characters (or set AUTH_ENABLED=false).');
     if (config.jwtSecret.length < 32) problems.push('JWT_SECRET must be at least 32 characters (or set AUTH_ENABLED=false).');
+    if (/^paste-|random-string/i.test(config.jwtSecret)) problems.push('JWT_SECRET is still the placeholder text. Generate a real secret (see .env).');
   }
+  config.corsOrigins.filter(o => o.startsWith('!')).forEach(o => problems.push(`CORS_ORIGINS has an invalid entry: "${o.slice(1)}" (use full origins like https://example.com).`));
   if (problems.length) {
     problems.forEach(p => log('error', 'Config error: ' + p));
     process.exit(1);
@@ -117,6 +117,7 @@ const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch
 const CATEGORIES = ['Oats', 'Flakes', 'Granola', 'Puffs', 'Rings', 'Muesli', 'Other'];
 const SUPPORT_SUBJECTS = ['order', 'stock', 'delivery', 'billing', 'feedback', 'other'];
 const SUPPORT_STATUSES = ['new', 'read', 'resolved'];
+const DEFAULT_FOOTER = 'Asante sana! Thank you for your business.';
 
 const cleanJson = {
   transform(doc, ret) {
@@ -173,8 +174,9 @@ const settingsSchema = new mongoose.Schema(
     receipts: {
       autoPrint: { type: Boolean, default: false },
       address: { type: Boolean, default: true },
-      footer: { type: String, default: 'Asante sana! Thank you for your business.' }
-    }
+      footer: { type: String, default: DEFAULT_FOOTER }
+    },
+    lastDailySent: { type: String, default: '' } // internal, never sent to the pages
   },
   { timestamps: true }
 );
@@ -219,13 +221,13 @@ const serializeMovement = doc => {
 
 const DEFAULT_SETTINGS = () => ({
   notifications: { low: true, out: true, daily: false, email: config.defaultEmail },
-  receipts: { autoPrint: false, address: true, footer: 'Asante sana! Thank you for your business.' }
+  receipts: { autoPrint: false, address: true, footer: DEFAULT_FOOTER }
 });
 
 const serializeSettings = doc => {
   const d = DEFAULT_SETTINGS();
   if (!doc) return d;
-  const s = doc.toObject();
+  const s = typeof doc.toObject === 'function' ? doc.toObject() : doc;
   return {
     notifications: Object.assign({}, d.notifications, s.notifications),
     receipts: Object.assign({}, d.receipts, s.receipts)
@@ -312,7 +314,7 @@ function parseSettings(b) {
   };
   const email = optText(n.email, 'Email', 254);
   if (email && !EMAIL_RE.test(email)) throw bad('Please enter a valid email address.');
-  const footer = optText(r.footer, 'Receipt footer', 200) || DEFAULT_SETTINGS().receipts.footer;
+  const footer = optText(r.footer, 'Receipt footer', 200) || DEFAULT_FOOTER;
 
   return {
     notifications: {
@@ -347,6 +349,119 @@ function parseSupport(b) {
     userAgent: typeof b.userAgent === 'string' ? b.userAgent.slice(0, 300) : '',
     submittedAt: submitted && !isNaN(submitted.getTime()) ? submitted : null
   };
+}
+
+/* ============================================================
+   EMAIL NOTIFICATIONS (optional)
+   Uses the Resend HTTPS API through Node's built-in fetch, so there is no
+   SMTP port to open and no extra package. Every send is fire-and-forget:
+   a failed email can never break a stock update or a form submission.
+   ============================================================ */
+const emailEnabled = () => !!config.resendKey;
+const oneLine = s => String(s || '').replace(/[\r\n]+/g, ' ').trim();
+
+async function sendEmail({ to, subject, text, replyTo }) {
+  if (!emailEnabled() || !to) return false;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + config.resendKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: config.emailFrom, to: [to], subject: oneLine(subject), text, ...(replyTo ? { reply_to: replyTo } : {}) }),
+      signal: ctl.signal
+    });
+    if (!r.ok) {
+      log('warn', 'Email provider rejected the message', { status: r.status, body: (await r.text()).slice(0, 200) });
+      return false;
+    }
+    return true;
+  } catch (e) {
+    log('warn', 'Email send failed', { error: e.message });
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const background = p => { Promise.resolve(p).catch(e => log('warn', 'Background task failed', { error: e.message })); };
+
+async function loadSettings() {
+  return serializeSettings(await Settings.findById('main'));
+}
+
+const stockState = (qty, threshold) => (qty <= 0 ? 'out' : qty <= (threshold == null ? 5 : threshold) ? 'low' : 'in');
+
+// Called after a stock change has been saved. Emails only when an item *crosses* into low/out.
+async function alertOnStockChange(item, qtyBefore, thresholdBefore) {
+  if (!emailEnabled()) return;
+  const before = stockState(qtyBefore, thresholdBefore);
+  const after = stockState(item.quantity, item.threshold);
+  if (before === after || after === 'in') return;
+  const s = await loadSettings();
+  if (!s.notifications.email) return;
+  if (after === 'out' && s.notifications.out) {
+    await sendEmail({
+      to: s.notifications.email,
+      subject: `Out of stock: ${item.name}`,
+      text: `${item.name} (${item.sku}) is now out of stock.\n\nPlease restock soon.\n\n— Golden Grain`
+    });
+  } else if (after === 'low' && s.notifications.low) {
+    await sendEmail({
+      to: s.notifications.email,
+      subject: `Low stock: ${item.name}`,
+      text: `${item.name} (${item.sku}) is running low: ${item.quantity} ${item.unit} left (alert level ${item.threshold}).\n\n— Golden Grain`
+    });
+  }
+}
+
+// Once a day, at DAILY_SUMMARY_HOUR in SHOP_TIMEZONE, when "Daily stock summary" is on.
+function shopClock() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: config.timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date()).reduce((a, p) => { a[p.type] = p.value; return a; }, {});
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+}
+
+async function maybeSendDailySummary() {
+  if (!emailEnabled() || mongoose.connection.readyState !== 1) return;
+  const { date, hour } = shopClock();
+  if (hour < config.dailyHour) return;
+  const s = await loadSettings();
+  if (!s.notifications.daily || !s.notifications.email) return;
+
+  // Atomic claim so two instances never send the same day's email twice.
+  const claimed = await Settings.findOneAndUpdate(
+    { _id: 'main', lastDailySent: { $ne: date } },
+    { $set: { lastDailySent: date } },
+    { new: true }
+  );
+  if (!claimed) return;
+
+  const [items, moves] = await Promise.all([
+    Item.find().sort({ name: 1 }).lean(),
+    Movement.find({ createdAt: { $gte: new Date(Date.now() - 86400000) } }).lean()
+  ]);
+  const value = items.reduce((t, i) => t + i.quantity * i.price, 0);
+  const out = items.filter(i => stockState(i.quantity, i.threshold) === 'out');
+  const low = items.filter(i => stockState(i.quantity, i.threshold) === 'low');
+  const received = moves.filter(m => m.type === 'in').reduce((t, m) => t + m.quantity, 0);
+  const issued = moves.filter(m => m.type === 'out').reduce((t, m) => t + m.quantity, 0);
+  const list = arr => (arr.length ? arr.map(i => `  • ${i.name} (${i.sku}): ${i.quantity} ${i.unit}`).join('\n') : '  None');
+
+  const ok = await sendEmail({
+    to: s.notifications.email,
+    subject: `Golden Grain daily summary · ${date}`,
+    text: [
+      `Daily stock summary for ${date}`, '',
+      `Items tracked: ${items.length}`,
+      `Stock value: Ksh ${value.toLocaleString('en-KE', { maximumFractionDigits: 2 })}`,
+      `Last 24h: ${received} received, ${issued} issued (${moves.length} movements)`, '',
+      `Out of stock (${out.length}):`, list(out), '',
+      `Low stock (${low.length}):`, list(low), '', '— Golden Grain'
+    ].join('\n')
+  });
+  if (!ok) await Settings.updateOne({ _id: 'main' }, { $set: { lastDailySent: '' } }); // retry on the next tick
 }
 
 /* ============================================================
@@ -441,11 +556,14 @@ inventory.get('/:id', wrap(async (req, res) => {
 
 inventory.put('/:id', wrap(async (req, res) => {
   const data = parseItem(req.body);
+  let qtyBefore = 0, thresholdBefore = 5;
   const after = await withTx(async session => {
     const before = await Item.findOneAndUpdate(
       { _id: req.params.id }, { $set: data }, { new: false, session, runValidators: true }
     );
     if (!before) throw notFound();
+    qtyBefore = before.quantity;
+    thresholdBefore = before.threshold;
     const delta = data.quantity - before.quantity;
     if (delta !== 0) {
       await Movement.create([{
@@ -455,6 +573,7 @@ inventory.put('/:id', wrap(async (req, res) => {
     }
     return Item.findById(req.params.id).session(session);
   });
+  background(alertOnStockChange(after, qtyBefore, thresholdBefore));
   res.json(after);
 }));
 
@@ -489,6 +608,7 @@ inventory.post('/:id/movements', wrap(async (req, res) => {
     return { item: updated, movement: mv };
   });
 
+  background(alertOnStockChange(item, b.type === 'in' ? item.quantity - qty : item.quantity + qty, item.threshold));
   res.status(201).json({ item, movement: serializeMovement(movement) });
 }));
 
@@ -496,8 +616,7 @@ inventory.post('/:id/movements', wrap(async (req, res) => {
 const settingsRouter = express.Router();
 
 settingsRouter.get('/', wrap(async (req, res) => {
-  const doc = await Settings.findById('main');
-  res.json({ settings: serializeSettings(doc) });
+  res.json({ settings: await loadSettings() });
 }));
 
 settingsRouter.put('/', wrap(async (req, res) => {
@@ -537,6 +656,18 @@ supportRouter.post('/messages', supportLimiter, wrap(async (req, res) => {
   const data = parseSupport(req.body);
   const doc = await SupportMessage.create({ ...data, ip: req.ip || '' });
   log('info', 'Support message received', { id: String(doc._id), subject: doc.subject });
+
+  background((async () => {
+    if (!emailEnabled()) return;
+    const s = await loadSettings();
+    await sendEmail({
+      to: s.notifications.email || config.defaultEmail,
+      replyTo: doc.email,
+      subject: `[Golden Grain support] ${doc.subject} — ${oneLine(doc.name)}`,
+      text: `From: ${doc.name} <${doc.email}>\nTopic: ${doc.subject}\n\n${doc.message}`
+    });
+  })());
+
   res.status(201).json({ ok: true, id: String(doc._id) });
 }));
 
@@ -564,10 +695,14 @@ supportRouter.delete('/messages/:id', requireAuth, wrap(async (req, res) => {
 
 /* ============================================================
    LOGIN PAGE (served at /login when auth is enabled)
+   /login?next=inventory.html returns to that page after sign-in.
+   The token is stored under the same key the pages read (goldenGrainToken),
+   so this only helps when the pages are served from this same server.
    ============================================================ */
 const LOGIN_HTML = `<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
 <title>Golden Grain · Sign in</title>
 <style>
 :root{--bg:#f6f1e7;--sf:#fff;--tx:#241a10;--tx2:#6b5943;--ln:#ddd0bd;--ac:#d48c3b;--ac2:#a9611a;--dg:#b34141;color-scheme:light}
@@ -585,18 +720,23 @@ button:disabled{opacity:.6}#e{color:var(--dg);font-size:.85rem;margin-top:12px;m
 <input id="p" type="password" placeholder="Password" autocomplete="current-password" required autofocus>
 <button id="b" type="submit">Sign in</button><div id="e" role="alert"></div></form>
 <script>
-document.getElementById('f').addEventListener('submit',async function(ev){
-  ev.preventDefault();
-  var b=document.getElementById('b'),e=document.getElementById('e');
-  b.disabled=true;e.textContent='';
-  try{
-    var r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});
-    var j=await r.json().catch(function(){return {}});
-    if(!r.ok)throw new Error(j.message||'We could not sign you in right now. Please try again.');
-    localStorage.setItem('goldenGrainToken',j.token||'');
-    location.replace('dashboard.html');
-  }catch(x){e.textContent=x.message;b.disabled=false;}
-});
+(function(){
+  var next=new URLSearchParams(location.search).get('next')||'';
+  // Only same-site relative targets: no scheme, no protocol-relative, no backslashes.
+  var dest=/^[A-Za-z0-9._\\-\\/]+(\\?[^\\s]*)?(#[^\\s]*)?$/.test(next)&&next.indexOf('//')<0&&next.indexOf(':')<0?next:'dashboard.html';
+  document.getElementById('f').addEventListener('submit',async function(ev){
+    ev.preventDefault();
+    var b=document.getElementById('b'),e=document.getElementById('e');
+    b.disabled=true;e.textContent='';
+    try{
+      var r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});
+      var j=await r.json().catch(function(){return {}});
+      if(!r.ok)throw new Error(j.message||'We could not sign you in right now. Please try again.');
+      localStorage.setItem('goldenGrainToken',j.token||'');
+      location.replace(dest);
+    }catch(x){e.textContent=x.message;b.disabled=false;}
+  });
+})();
 </script></body></html>`;
 
 /* ============================================================
@@ -604,6 +744,7 @@ document.getElementById('f').addEventListener('submit',async function(ev){
    ============================================================ */
 const app = express();
 let shuttingDown = false;
+let dbReady = false;
 
 app.disable('x-powered-by');
 app.set('trust proxy', config.trustProxy);
@@ -623,6 +764,9 @@ app.use((req, res, next) => {
   next();
 });
 
+const corsList = config.corsOrigins.filter(o => o !== '*' && !o.startsWith('!'));
+const corsAny = config.corsOrigins.includes('*');
+
 app.use(helmet({
   contentSecurityPolicy: {
     useDefaults: true,
@@ -632,31 +776,36 @@ app.use(helmet({
       'style-src': ["'self'", "'unsafe-inline'", 'https://cdnjs.cloudflare.com'],
       'font-src': ["'self'", 'https://cdnjs.cloudflare.com', 'data:'],
       'img-src': ["'self'", 'data:'],
-      'connect-src': ["'self'", ...config.corsOrigins],
+      'connect-src': ["'self'", ...corsList],
       'object-src': ["'none'"],
       'frame-ancestors': ["'none'"],
       'upgrade-insecure-requests': config.isProd ? [] : null
     }
   },
-  crossOriginEmbedderPolicy: false
+  crossOriginEmbedderPolicy: false,
+  // The API is read by pages on other origins when CORS is configured.
+  crossOriginResourcePolicy: { policy: 'cross-origin' }
 }));
 
-if (config.corsOrigins.length) {
+// CORS: needed only when the HTML pages live on a different origin than this API.
+// The pages send a Bearer token (no cookies), so no credentials flag is needed.
+if (corsList.length || corsAny) {
   app.use('/api', cors({
-    origin: (origin, cb) => cb(null, !origin || config.corsOrigins.includes(origin)),
+    origin: (origin, cb) => cb(null, !origin || corsAny || corsList.includes(origin)),
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Accept'],
+    exposedHeaders: ['X-Request-Id', 'Retry-After', 'RateLimit-Remaining', 'RateLimit-Reset'],
     maxAge: 600
   }));
 }
 
 app.use(compression());
 
-// Health checks (no auth, no rate limit)
-app.get('/healthz', (req, res) => res.json({ status: 'ok', uptime: Math.round(process.uptime()) }));
+// Health checks (no auth, no rate limit). /healthz answers even while the database is still connecting.
+app.get('/healthz', (req, res) => res.json({ status: 'ok', uptime: Math.round(process.uptime()), db: dbReady }));
 app.get('/readyz', wrap(async (req, res) => {
   if (shuttingDown) return res.status(503).json({ status: 'shutting_down' });
-  if (mongoose.connection.readyState !== 1) return res.status(503).json({ status: 'db_unavailable' });
+  if (!dbReady || mongoose.connection.readyState !== 1) return res.status(503).json({ status: 'db_unavailable' });
   await mongoose.connection.db.admin().ping();
   res.json({ status: 'ready' });
 }));
@@ -668,13 +817,21 @@ app.use('/api', rateLimit({
   limit: config.rateLimitMax,
   standardHeaders: true,
   legacyHeaders: false,
+  skip: req => req.method === 'OPTIONS',
   message: { message: 'Too many requests. Please slow down and try again shortly.' }
 }));
 app.use('/api', express.json({ limit: '100kb' }));
 
+// While MongoDB is still connecting (e.g. right after a cold start) answer clearly instead of hanging.
+app.use('/api', (req, res, next) => {
+  if (dbReady || req.method === 'OPTIONS') return next();
+  res.setHeader('Retry-After', '5');
+  next(new HttpError(503, STARTING));
+});
+
 app.use('/api/auth/login', rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 10,
+  limit: config.loginRateLimit,
   skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
@@ -687,9 +844,12 @@ app.use('/api/support', supportRouter);
 app.use('/api', (req, res, next) => next(notFound('Not found.')));
 
 // Frontend
-if (config.authEnabled) {
-  app.get('/login', (req, res) => res.type('html').send(LOGIN_HTML));
-}
+app.get('/login', (req, res) => {
+  if (!config.authEnabled) return res.redirect('/dashboard.html');
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('html').send(LOGIN_HTML);
+});
+app.get('/favicon.ico', (req, res) => res.status(204).end());
 app.use(express.static(config.staticDir, {
   extensions: ['html'],
   index: false,
@@ -728,15 +888,18 @@ app.use((err, req, res, next) => {
     log('error', 'Unhandled error', {
       id: req.id, path: req.path, error: err.message, stack: config.isProd ? undefined : err.stack
     });
-    message = GENERIC;
+    message = status === 503 && err instanceof HttpError ? message : GENERIC;
   }
   res.status(status).json({ message, requestId: req.id });
 });
 
 /* ============================================================
    STARTUP & SHUTDOWN
+   The HTTP server starts listening first (so hosts see an open port and the
+   pages get a quick, clear answer), while MongoDB connects in the background.
    ============================================================ */
 let server;
+const timers = [];
 
 async function connectMongo() {
   mongoose.set('strictQuery', true);
@@ -749,44 +912,69 @@ async function connectMongo() {
     maxPoolSize: 20,
     minPoolSize: 2,
     serverSelectionTimeoutMS: 10000,
-    socketTimeoutMS: 45000,
-    retryWrites: true
+    socketTimeoutMS: 45000
   };
 
-  for (let attempt = 1; ; attempt++) {
+  for (let attempt = 1; !shuttingDown; attempt++) {
     try {
       await mongoose.connect(config.mongoUri, opts);
+      // Create collections and indexes up front (required before transactions touch them)
+      await Promise.all([Item.init(), Movement.init(), Settings.init(), SupportMessage.init()]);
+      dbReady = true;
       log('info', 'Connected to MongoDB Atlas', { db: mongoose.connection.name });
       return;
     } catch (e) {
-      if (attempt >= 5) throw e;
-      const wait = attempt * 2000;
-      log('warn', `MongoDB connection failed (attempt ${attempt}/5), retrying in ${wait}ms`, { error: e.message });
+      const wait = Math.min(attempt * 2000, 30000);
+      log('error', `MongoDB connection failed (attempt ${attempt}), retrying in ${wait}ms`, {
+        error: e.message,
+        hint: /auth/i.test(e.message) ? 'Check the username/password in MONGODB_URI.' : /ENOTFOUND|ECONN|timed out|selection|whitelist|IP/i.test(e.message) ? 'In Atlas > Network Access, allow this server’s IP (or 0.0.0.0/0).' : undefined
+      });
+      try { await mongoose.disconnect(); } catch (x) { /* ignore */ }
       await new Promise(r => setTimeout(r, wait));
     }
   }
 }
 
+function startBackgroundJobs() {
+  if (emailEnabled()) {
+    timers.push(setInterval(() => background(maybeSendDailySummary()), 15 * 60 * 1000));
+    log('info', 'Email notifications enabled', { dailyHour: config.dailyHour, timeZone: config.timeZone });
+  }
+  const pingUrl = config.keepAliveUrl.replace(/\/+$/, '');
+  if (config.keepAlive && pingUrl) {
+    timers.push(setInterval(() => { fetch(pingUrl + '/healthz').catch(() => {}); }, 10 * 60 * 1000));
+    log('info', 'Keep-alive pings enabled', { url: pingUrl });
+  }
+  timers.forEach(t => t.unref());
+}
+
 async function start() {
   validateConfig();
-  await connectMongo();
-  // Create collections and indexes up front (required before transactions touch them)
-  await Promise.all([Item.init(), Movement.init(), Settings.init(), SupportMessage.init()]);
 
   server = http.createServer(app);
   server.keepAliveTimeout = 65000; // above typical proxy/load balancer idle timeouts
   server.headersTimeout = 66000;
-  server.listen(config.port, () => {
-    log('info', 'Golden Grain API listening', {
-      port: config.port, env: config.env, auth: config.authEnabled, transactions: config.useTx, static: config.staticDir
+  server.requestTimeout = 60000;
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(config.port, () => {
+      log('info', 'Golden Grain API listening', {
+        port: config.port, env: config.env, auth: config.authEnabled, transactions: config.useTx,
+        cors: corsAny ? ['*'] : corsList, static: config.staticDir
+      });
+      resolve();
     });
   });
+
+  startBackgroundJobs();
+  connectMongo().catch(e => { log('error', 'MongoDB setup failed', { error: e.message }); process.exit(1); });
 }
 
 async function shutdown(signal, code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   log('info', `${signal} received, shutting down`);
+  timers.forEach(clearInterval);
   setTimeout(() => { log('error', 'Forced shutdown'); process.exit(1); }, 10000).unref();
   try {
     if (server) {
